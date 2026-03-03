@@ -7,12 +7,26 @@ import {
   BadRequestException,
 } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
+import { extname } from 'path'
 import type { Response } from 'express'
 import { streamText, Output } from 'ai'
 import { openai } from '@ai-sdk/openai'
 import { COMPLETION_NOTE_SYSTEM_PROMPT } from './completion-note.prompt'
 import { completionNoteSchema } from './completion-note.schema'
 import { CompletionNotesService } from './completion-notes.service'
+
+const AUDIO_MIME_TYPES: Record<string, string> = {
+  flac: 'audio/flac',
+  m4a: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  mp4: 'audio/mp4',
+  mpeg: 'audio/mpeg',
+  mpga: 'audio/mpeg',
+  oga: 'audio/ogg',
+  ogg: 'audio/ogg',
+  wav: 'audio/wav',
+  webm: 'audio/webm',
+}
 
 @Controller('completion-notes')
 export class CompletionNotesController {
@@ -32,8 +46,18 @@ export class CompletionNotesController {
       )
     }
 
+    const ext = extname(file.originalname).toLowerCase().replace('.', '')
+    const mimeType = AUDIO_MIME_TYPES[ext]
+
+    if (!mimeType) {
+      throw new BadRequestException(
+        `Invalid file format. Supported formats: ${Object.keys(AUDIO_MIME_TYPES).join(', ')}`,
+      )
+    }
+
     const transcription = await this.completionNotesService.transcribe(
       file.buffer,
+      mimeType,
     )
 
     const result = streamText({

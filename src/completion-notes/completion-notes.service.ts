@@ -1,13 +1,16 @@
 import { Injectable } from '@nestjs/common'
-import { experimental_transcribe as transcribe } from 'ai'
 import { openai } from '@ai-sdk/openai'
 
 @Injectable()
 export class CompletionNotesService {
-  async transcribe(audioBuffer: Buffer): Promise<string> {
-    const { text } = await transcribe({
-      model: openai.transcription('whisper-1'),
-      audio: audioBuffer,
+  async transcribe(audioBuffer: Buffer, mimeType: string): Promise<string> {
+    const model = openai.transcription('whisper-1')
+
+    const { text } = await model.doGenerate({
+      audio: new Uint8Array(audioBuffer),
+      mediaType: mimeType,
+      providerOptions: {},
+      headers: {},
     })
 
     return text
