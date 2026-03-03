@@ -1,19 +1,18 @@
 import {
   Controller,
   Post,
-  Res,
+  Param,
+  Sse,
   UploadedFile,
   UseInterceptors,
   BadRequestException,
+  NotFoundException,
 } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
 import { extname } from 'path'
-import type { Response } from 'express'
-import { streamText, Output } from 'ai'
-import { openai } from '@ai-sdk/openai'
-import { COMPLETION_NOTE_SYSTEM_PROMPT } from './completion-note.prompt'
-import { completionNoteSchema } from './completion-note.schema'
+import { Observable } from 'rxjs'
 import { CompletionNotesService } from './completion-notes.service'
+import { CompletionNotesStore, type JobEvent } from './completion-notes.store'
 
 const AUDIO_MIME_TYPES: Record<string, string> = {
   flac: 'audio/flac',
@@ -32,14 +31,12 @@ const AUDIO_MIME_TYPES: Record<string, string> = {
 export class CompletionNotesController {
   constructor(
     private readonly completionNotesService: CompletionNotesService,
+    private readonly store: CompletionNotesStore,
   ) {}
 
   @Post()
   @UseInterceptors(FileInterceptor('audio'))
-  async transcribe(
-    @UploadedFile() file: Express.Multer.File,
-    @Res() res: Response,
-  ) {
+  async create(@UploadedFile() file: Express.Multer.File) {
     if (!file) {
       throw new BadRequestException(
         'Audio file is required. Send it as multipart/form-data with field name "audio".',
@@ -60,40 +57,60 @@ export class CompletionNotesController {
       mimeType,
     )
 
-    const result = streamText({
-      model: openai('gpt-4.1'),
-      system: COMPLETION_NOTE_SYSTEM_PROMPT,
-      prompt: `TRANSCRIPT:\n<<<\n${transcription}\n>>>`,
-      temperature: 0,
-      output: Output.object({ schema: completionNoteSchema }),
-      onError({ error }) {
-        console.error('Stream error:', error)
-      },
-    })
+    const job = this.store.create(transcription)
 
-    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
-    res.setHeader('Cache-Control', 'no-cache, no-transform')
-    res.setHeader('Connection', 'keep-alive')
+    this.completionNotesService
+      .generateNote(job.id, transcription)
+      .catch(() => {
+        /* errors handled inside generateNote via store.fail() */
+      })
 
-    try {
-      for await (const partial of result.partialOutputStream) {
-        res.write(JSON.stringify({ type: 'partial', data: partial }) + '\n')
+    return { id: job.id }
+  }
+
+  @Sse(':id/stream')
+  stream(@Param('id') id: string): Observable<MessageEvent> {
+    const job = this.store.get(id)
+
+    if (!job) {
+      throw new NotFoundException(`Job ${id} not found`)
+    }
+
+    return new Observable<MessageEvent>((subscriber) => {
+      for (const partial of job.partials) {
+        subscriber.next({
+          data: { type: 'partial', data: partial },
+        } as MessageEvent)
       }
 
-      const finalObject = await result.output
+      if (job.status === 'completed') {
+        subscriber.next({
+          data: { type: 'final', data: job.result },
+        } as MessageEvent)
+        subscriber.complete()
+        return
+      }
 
-      res.write(JSON.stringify({ type: 'final', data: finalObject }) + '\n')
-      res.end()
-    } catch {
-      res.write(
-        JSON.stringify({
-          type: 'error',
-          data: {
-            message: 'Unable to generate completion note from this recording.',
-          },
-        }) + '\n',
-      )
-      res.end()
-    }
+      if (job.status === 'error') {
+        subscriber.next({
+          data: { type: 'error', data: { message: job.error } },
+        } as MessageEvent)
+        subscriber.complete()
+        return
+      }
+
+      const listener = (event: JobEvent) => {
+        subscriber.next({ data: event } as MessageEvent)
+        if (event.type === 'final' || event.type === 'error') {
+          subscriber.complete()
+        }
+      }
+
+      this.store.subscribe(id, listener)
+
+      subscriber.add(() => {
+        this.store.unsubscribe(id, listener)
+      })
+    })
   }
 }
