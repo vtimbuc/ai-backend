@@ -8,42 +8,11 @@ import {
 } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
 import type { Response } from 'express'
-import 'multer'
 import { streamText, Output } from 'ai'
 import { openai } from '@ai-sdk/openai'
-import { z } from 'zod'
+import { COMPLETION_NOTE_SYSTEM_PROMPT } from './completion-note.prompt'
+import { completionNoteSchema } from './completion-note.schema'
 import { CompletionNotesService } from './completion-notes.service'
-
-const SYSTEM_PROMPT = `You are a medical scribe assistant. You will receive a raw transcription of a clinical appointment completion note recorded by a practitioner.
-
-Your task is to extract and structure the transcription into clinical completion notes.
-
-Rules:
-- Preserve all clinical information from the transcription accurately. Do not fabricate or infer information not present in the transcription.
-- Use clear, professional medical language.
-- Omit fields that have no relevant content in the transcription (leave them out or set to null).`
-
-export const completionNoteSchema = z.object({
-  chiefComplaint: z
-    .string()
-    .nullable()
-    .describe('The primary reason for the visit'),
-  historyOfPresentIllness: z
-    .string()
-    .nullable()
-    .describe('Relevant history and context'),
-  assessment: z.string().nullable().describe('Clinical findings and diagnosis'),
-  plan: z
-    .string()
-    .nullable()
-    .describe('Treatment plan, medications, follow-ups'),
-  additionalNotes: z
-    .string()
-    .nullable()
-    .describe('Any other relevant observations'),
-})
-
-export type CompletionNote = z.infer<typeof completionNoteSchema>
 
 @Controller('completion-notes')
 export class CompletionNotesController {
@@ -68,12 +37,36 @@ export class CompletionNotesController {
     )
 
     const result = streamText({
-      model: openai('gpt-4o'),
-      system: SYSTEM_PROMPT,
-      prompt: transcription,
+      model: openai('gpt-4.1'),
+      system: COMPLETION_NOTE_SYSTEM_PROMPT,
+      prompt: `TRANSCRIPT:\n<<<\n${transcription}\n>>>`,
+      temperature: 0,
       output: Output.object({ schema: completionNoteSchema }),
     })
 
-    result.pipeTextStreamToResponse(res)
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-cache, no-transform')
+    res.setHeader('Connection', 'keep-alive')
+
+    try {
+      for await (const partial of result.partialOutputStream) {
+        res.write(JSON.stringify({ type: 'partial', data: partial }) + '\n')
+      }
+
+      const finalObject = await result.output
+
+      res.write(JSON.stringify({ type: 'final', data: finalObject }) + '\n')
+      res.end()
+    } catch {
+      res.write(
+        JSON.stringify({
+          type: 'error',
+          data: {
+            message: 'Unable to generate completion note from this recording.',
+          },
+        }) + '\n',
+      )
+      res.end()
+    }
   }
 }

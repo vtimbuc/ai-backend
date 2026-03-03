@@ -5,11 +5,11 @@ import { openai } from '@ai-sdk/openai'
 @Injectable()
 export class CompletionNotesService {
   async transcribe(audioBuffer: Buffer): Promise<string> {
-    const transcript = await transcribe({
+    const { text } = await transcribe({
       model: openai.transcription('whisper-1'),
       audio: audioBuffer,
     })
 
-    return transcript.text
+    return text
   }
 }
