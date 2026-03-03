@@ -66,6 +66,9 @@ export class CompletionNotesController {
       prompt: `TRANSCRIPT:\n<<<\n${transcription}\n>>>`,
       temperature: 0,
       output: Output.object({ schema: completionNoteSchema }),
+      onError({ error }) {
+        console.error('Stream error:', error)
+      },
     })
 
     res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
