@@ -16,17 +16,28 @@ import type { SearchResult } from '../documents/document.schemas'
 export interface EnrichedSearchResult extends SearchResult {
   index: number
   contactNumbers: string[]
+  emailAddresses: string[]
 }
 
 // UK phone number regex: matches 01x, 02x, 03x, 07x, 08x, 0800, +44, etc.
 const UK_PHONE_REGEX =
   /(?:(?:\+44\s?|0)(?:\d\s?){9,10})|(?:(?:\+44\s?|0)(?:800|808|845|870|900|901|902|903)\s?\d{3,4}\s?\d{3,4})/g
 
+// Email regex: standard email pattern for extracting addresses from RAG content
+const UK_EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g
+
 export function extractPhoneNumbers(text: string): string[] {
   const matches = text.match(UK_PHONE_REGEX)
   if (!matches) return []
   // Normalise: strip whitespace
   const unique = new Set(matches.map((m) => m.replace(/\s/g, '')))
+  return Array.from(unique)
+}
+
+export function extractEmailAddresses(text: string): string[] {
+  const matches = text.match(UK_EMAIL_REGEX)
+  if (!matches) return []
+  const unique = new Set(matches.map((m) => m.toLowerCase()))
   return Array.from(unique)
 }
 
@@ -46,7 +57,7 @@ export class AppointmentNotesService {
     const { text } = await model.doGenerate({
       audio: new Uint8Array(audioBuffer),
       mediaType: mimeType,
-      providerOptions: {},
+      providerOptions: { openai: { language: 'en' } },
       headers: {},
     })
 
@@ -77,8 +88,11 @@ export class AppointmentNotesService {
       const withContacts = enrichedResults.filter(
         (r) => r.contactNumbers.length > 0,
       ).length
+      const withEmails = enrichedResults.filter(
+        (r) => r.emailAddresses.length > 0,
+      ).length
       this.logger.log(
-        `Job ${jobId} | Enriched results: ${withContacts}/${enrichedResults.length} have contact numbers`,
+        `Job ${jobId} | Enriched results: ${withContacts}/${enrichedResults.length} have contact numbers, ${withEmails}/${enrichedResults.length} have email addresses`,
       )
 
       // 5. Emit RAG results to client before LLM generation
@@ -101,6 +115,7 @@ export class AppointmentNotesService {
       ...result,
       index,
       contactNumbers: extractPhoneNumbers(result.parentContent),
+      emailAddresses: extractEmailAddresses(result.parentContent),
     }))
   }
 
