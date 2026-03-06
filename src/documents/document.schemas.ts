@@ -50,3 +50,47 @@ export interface ChildChunk {
   childIndex: number
   embedding?: number[]
 }
+
+export interface FormField {
+  name: string
+  type: 'text' | 'checkbox' | 'radio' | 'dropdown' | 'signature'
+  value: string | null
+  options?: string[]
+  page: number
+  required?: boolean
+}
+
+export interface ExtractedImage {
+  pageIndex: number | null
+  data: string // base64
+  label: string
+}
+
+export interface DiagramDescription {
+  pageIndex: number | null
+  label: string
+  description: string
+}
+
+export interface DoclingChunk {
+  text: string
+  sectionPath: string[]
+  pageNumbers: number[]
+  chunkType: 'text' | 'table' | 'procedure' | 'diagram'
+  chunkIndex: number
+}
+
+export interface DoclingResult {
+  chunks: DoclingChunk[]
+  images: ExtractedImage[]
+  formFields: FormField[]
+  markdown: string
+  pageCount: number
+}
+
+export interface ParseResult {
+  markdown: string
+  chunks: DoclingChunk[]
+  formFields: FormField[]
+  pageCount: number
+}

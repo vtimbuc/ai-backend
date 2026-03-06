@@ -5,6 +5,7 @@ import type {
   ParentChunk,
   ChildChunk,
   SearchResult,
+  FormField,
 } from './document.schemas.js'
 
 export interface DocumentRecord {
@@ -13,6 +14,7 @@ export interface DocumentRecord {
   original_filename: string | null
   storage_path: string | null
   parsed_markdown: string | null
+  form_fields: FormField[] | null
   page_count: number | null
   status: string
   error: string | null
@@ -21,13 +23,22 @@ export interface DocumentRecord {
 
 @Injectable()
 export class VectorStoreService {
-  private readonly supabase: SupabaseClient
+  private readonly supabase: SupabaseClient | undefined
 
   constructor(private readonly config: ConfigService) {
-    this.supabase = createClient(
-      this.config.getOrThrow<string>('SUPABASE_URL'),
-      this.config.getOrThrow<string>('SUPABASE_SERVICE_ROLE_KEY'),
-    )
+    const url = this.config.get<string>('SUPABASE_URL')
+    const key = this.config.get<string>('SUPABASE_SERVICE_ROLE_KEY')
+    if (url && key) {
+      this.supabase = createClient(url, key)
+    }
+  }
+
+  private requireSupabase(): SupabaseClient {
+    if (!this.supabase)
+      throw new Error(
+        'Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
+      )
+    return this.supabase
   }
 
   async createDocument(doc: {
@@ -36,17 +47,23 @@ export class VectorStoreService {
     storagePath: string
     pageCount: number
     parsedMarkdown: string
+    formFields?: FormField[]
   }): Promise<string> {
-    const { data, error } = await this.supabase
+    const row: Record<string, unknown> = {
+      name: doc.name,
+      original_filename: doc.originalFilename,
+      storage_path: doc.storagePath,
+      page_count: doc.pageCount,
+      parsed_markdown: doc.parsedMarkdown,
+      status: 'processing',
+    }
+    if (doc.formFields && doc.formFields.length > 0) {
+      row.form_fields = JSON.stringify(doc.formFields)
+    }
+
+    const { data, error } = await this.requireSupabase()
       .from('documents')
-      .insert({
-        name: doc.name,
-        original_filename: doc.originalFilename,
-        storage_path: doc.storagePath,
-        page_count: doc.pageCount,
-        parsed_markdown: doc.parsedMarkdown,
-        status: 'processing',
-      })
+      .insert(row)
       .select('id')
       .single()
 
@@ -61,7 +78,7 @@ export class VectorStoreService {
   ): Promise<void> {
     const update: Record<string, unknown> = { status }
     if (error) update.error = error
-    const { error: err } = await this.supabase
+    const { error: err } = await this.requireSupabase()
       .from('documents')
       .update(update)
       .eq('id', id)
@@ -69,7 +86,7 @@ export class VectorStoreService {
   }
 
   async getDocument(id: string): Promise<DocumentRecord | null> {
-    const { data, error } = await this.supabase
+    const { data, error } = await this.requireSupabase()
       .from('documents')
       .select('*')
       .eq('id', id)
@@ -80,28 +97,28 @@ export class VectorStoreService {
 
   async deleteAll(): Promise<void> {
     // Clear all files from storage bucket
-    const { data: files } = await this.supabase.storage
+    const { data: files } = await this.requireSupabase().storage
       .from('documents')
       .list('pdfs')
     if (files && files.length > 0) {
       const paths = files.map((f) => `pdfs/${f.name}`)
-      await this.supabase.storage.from('documents').remove(paths)
+      await this.requireSupabase().storage.from('documents').remove(paths)
     }
 
     // Delete all rows — cascade handles pages, parent chunks, child chunks
-    await this.supabase
+    await this.requireSupabase()
       .from('document_child_chunks')
       .delete()
       .gte('created_at', '1970-01-01')
-    await this.supabase
+    await this.requireSupabase()
       .from('document_parent_chunks')
       .delete()
       .gte('created_at', '1970-01-01')
-    await this.supabase
+    await this.requireSupabase()
       .from('document_pages')
       .delete()
       .gte('created_at', '1970-01-01')
-    await this.supabase
+    await this.requireSupabase()
       .from('documents')
       .delete()
       .gte('created_at', '1970-01-01')
@@ -112,10 +129,10 @@ export class VectorStoreService {
     if (!doc) return
 
     if (doc.storage_path) {
-      await this.supabase.storage.from('documents').remove([doc.storage_path])
+      await this.requireSupabase().storage.from('documents').remove([doc.storage_path])
     }
 
-    const { error } = await this.supabase
+    const { error } = await this.requireSupabase()
       .from('documents')
       .delete()
       .eq('id', id)
@@ -138,7 +155,7 @@ export class VectorStoreService {
     const batchSize = 50
     for (let i = 0; i < rows.length; i += batchSize) {
       const batch = rows.slice(i, i + batchSize)
-      const { error } = await this.supabase.from('document_pages').insert(batch)
+      const { error } = await this.requireSupabase().from('document_pages').insert(batch)
       if (error)
         throw new Error(`Failed to insert document pages: ${error.message}`)
     }
@@ -157,7 +174,7 @@ export class VectorStoreService {
       chunk_index: c.metadata.chunkIndex,
     }))
 
-    const { data, error } = await this.supabase
+    const { data, error } = await this.requireSupabase()
       .from('document_parent_chunks')
       .insert(rows)
       .select('id')
@@ -195,7 +212,7 @@ export class VectorStoreService {
     const batchSize = 50
     for (let i = 0; i < rows.length; i += batchSize) {
       const batch = rows.slice(i, i + batchSize)
-      const { error } = await this.supabase
+      const { error } = await this.requireSupabase()
         .from('document_child_chunks')
         .insert(batch)
       if (error)
@@ -205,7 +222,7 @@ export class VectorStoreService {
 
   async uploadPdf(filename: string, buffer: Buffer): Promise<string> {
     const path = `pdfs/${Date.now()}-${filename}`
-    const { error } = await this.supabase.storage
+    const { error } = await this.requireSupabase().storage
       .from('documents')
       .upload(path, buffer, { contentType: 'application/pdf' })
     if (error) throw new Error(`Failed to upload PDF: ${error.message}`)
@@ -217,10 +234,13 @@ export class VectorStoreService {
     queryText: string,
     limit: number,
   ): Promise<SearchResult[]> {
-    const { data, error } = await this.supabase.rpc('hybrid_search', {
+    const { data, error } = await this.requireSupabase().rpc('hybrid_search', {
       query_embedding: JSON.stringify(queryEmbedding),
       query_text: queryText,
       match_limit: limit,
+      vector_weight: 0.8,
+      fts_weight: 0.2,
+      rrf_k: 60,
     })
 
     if (error) throw new Error(`Search failed: ${error.message}`)

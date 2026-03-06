@@ -42,9 +42,13 @@ export class EmbedderService {
     }
   }
 
-  async embedQuery(text: string): Promise<number[]> {
+  async embedQuery(text: string, dimensions?: number): Promise<number[]> {
     const embeddings = await this.embedWithRetry([text])
-    return embeddings[0]
+    const full = embeddings[0]
+    if (dimensions && dimensions < full.length) {
+      return truncateAndNormalize(full, dimensions)
+    }
+    return full
   }
 
   private async embedWithRetry(texts: string[]): Promise<number[][]> {
@@ -67,4 +71,17 @@ export class EmbedderService {
     }
     throw new Error('Embedding failed after all retries')
   }
+}
+
+/**
+ * Matryoshka truncation: take the first N dimensions and L2-normalize.
+ * Valid for text-embedding-3-small/large which use MRL training.
+ */
+function truncateAndNormalize(vec: number[], dims: number): number[] {
+  const truncated = vec.slice(0, dims)
+  let norm = 0
+  for (const v of truncated) norm += v * v
+  norm = Math.sqrt(norm)
+  if (norm === 0) return truncated
+  return truncated.map((v) => v / norm)
 }

@@ -1,34 +1,31 @@
 import { Injectable } from '@nestjs/common'
 import { randomUUID } from 'crypto'
-import type { HomeVisitNote } from './appointment-note.schema'
+import type {
+  AppointmentNoteResult,
+  Step1Extraction,
+  Step2Actions,
+  Step3Compliance,
+} from './appointment-note.schema'
 
 export type JobStatus = 'processing' | 'completed' | 'error'
 
-export type JobStage =
-  | 'transcribing'
-  | 'searching_policies'
-  | 'generating_note'
-  | 'complete'
+export type JobEventType = 'partial' | 'final' | 'error'
 
 export interface JobEvent {
-  type:
-    | 'stage_change'
-    | 'transcript'
-    | 'rag_results'
-    | 'partial'
-    | 'final'
-    | 'error'
+  type: JobEventType
   data: unknown
 }
 
 export interface AppointmentJob {
   id: string
   status: JobStatus
-  stage: JobStage
   transcription?: string
   ragResults?: unknown[]
   partials: unknown[]
-  result?: HomeVisitNote
+  step1Result?: Step1Extraction
+  step2Result?: Step2Actions
+  step3Result?: Step3Compliance
+  result?: AppointmentNoteResult
   error?: string
   listeners: Set<(event: JobEvent) => void>
   createdAt: Date
@@ -42,7 +39,6 @@ export class AppointmentNotesStore {
     const job: AppointmentJob = {
       id: randomUUID(),
       status: 'processing',
-      stage: 'transcribing',
       partials: [],
       listeners: new Set(),
       createdAt: new Date(),
@@ -55,25 +51,16 @@ export class AppointmentNotesStore {
     return this.jobs.get(id)
   }
 
-  setStage(id: string, stage: JobStage): void {
-    const job = this.jobs.get(id)
-    if (!job) return
-    job.stage = stage
-    this.notify(job, { type: 'stage_change', data: { stage } })
-  }
-
   setTranscript(id: string, transcription: string): void {
     const job = this.jobs.get(id)
     if (!job) return
     job.transcription = transcription
-    this.notify(job, { type: 'transcript', data: { transcription } })
   }
 
-  emitRagResults(id: string, results: unknown[]): void {
+  setRagResults(id: string, results: unknown[]): void {
     const job = this.jobs.get(id)
     if (!job) return
     job.ragResults = results
-    this.notify(job, { type: 'rag_results', data: { results } })
   }
 
   addPartial(id: string, partial: unknown): void {
@@ -83,13 +70,34 @@ export class AppointmentNotesStore {
     this.notify(job, { type: 'partial', data: partial })
   }
 
-  complete(id: string, result: HomeVisitNote): void {
+  completeStep1(id: string, result: Step1Extraction): void {
+    const job = this.jobs.get(id)
+    if (!job) return
+    job.step1Result = result
+  }
+
+  completeStep2(id: string, result: Step2Actions): void {
+    const job = this.jobs.get(id)
+    if (!job) return
+    job.step2Result = result
+  }
+
+  completeStep3(id: string, result: Step3Compliance): void {
+    const job = this.jobs.get(id)
+    if (!job) return
+    job.step3Result = result
+  }
+
+  complete(id: string): void {
     const job = this.jobs.get(id)
     if (!job) return
     job.status = 'completed'
-    job.stage = 'complete'
-    job.result = result
-    this.notify(job, { type: 'final', data: result })
+    job.result = {
+      step1: job.step1Result!,
+      step2: job.step2Result!,
+      step3: job.step3Result,
+    }
+    this.notify(job, { type: 'final', data: job.result })
   }
 
   fail(id: string, error: string): void {

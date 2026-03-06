@@ -3,11 +3,21 @@ import { openai } from '@ai-sdk/openai'
 import { streamText, Output, generateObject } from 'ai'
 import { z } from 'zod'
 import {
-  APPOINTMENT_NOTE_SYSTEM_PROMPT,
   RAG_QUERY_EXTRACTION_PROMPT,
-  buildPrompt,
+  STEP1_SYSTEM_PROMPT,
+  STEP2_SYSTEM_PROMPT,
+  STEP3_SYSTEM_PROMPT,
+  buildStep1Prompt,
+  buildStep2Prompt,
+  buildStep3Prompt,
 } from './appointment-note.prompt'
-import { homeVisitNoteSchema } from './appointment-note.schema'
+import {
+  Step1ExtractionSchema,
+  Step2ActionsSchema,
+  Step3ComplianceSchema,
+  type Step1Extraction,
+  type Step2Actions,
+} from './appointment-note.schema'
 import { AppointmentNotesStore } from './appointment-notes.store'
 import { EmbedderService } from '../documents/embedder.service'
 import { VectorStoreService } from '../documents/vector-store.service'
@@ -69,14 +79,13 @@ export class AppointmentNotesService {
     transcription: string,
   ): Promise<void> {
     try {
-      // 1. Emit transcript
+      // 1. Store transcript
       this.store.setTranscript(jobId, transcription)
       this.logger.log(
         `Job ${jobId} | Transcript: ${transcription.length.toLocaleString()} chars`,
       )
 
       // 2. Extract RAG search queries
-      this.store.setStage(jobId, 'searching_policies')
       const queries = await this.extractRagQueries(transcription)
       this.logger.log(`Job ${jobId} | RAG queries: ${JSON.stringify(queries)}`)
 
@@ -85,22 +94,44 @@ export class AppointmentNotesService {
 
       // 4. Enrich RAG results with indices and extracted phone numbers
       const enrichedResults = this.enrichRagResults(ragExcerpts)
-      const withContacts = enrichedResults.filter(
-        (r) => r.contactNumbers.length > 0,
-      ).length
-      const withEmails = enrichedResults.filter(
-        (r) => r.emailAddresses.length > 0,
-      ).length
       this.logger.log(
-        `Job ${jobId} | Enriched results: ${withContacts}/${enrichedResults.length} have contact numbers, ${withEmails}/${enrichedResults.length} have email addresses`,
+        `Job ${jobId} | Enriched results: ${enrichedResults.length} total`,
       )
 
-      // 5. Emit RAG results to client before LLM generation
-      this.store.emitRagResults(jobId, enrichedResults)
+      // 5. Store RAG results
+      this.store.setRagResults(jobId, enrichedResults)
 
-      // 6. Generate structured note with streaming
-      this.store.setStage(jobId, 'generating_note')
-      await this.generateNote(jobId, transcription, ragExcerpts)
+      // 6. Step 1: Clinical Extraction & SOAP
+      const step1Result = await this.generateStep1(jobId, transcription)
+      this.logger.log(`Job ${jobId} | Step 1 complete`)
+
+      // 7. Step 2: Action Items & Forms (with enriched RAG contact info)
+      const step2Result = await this.generateStep2(
+        jobId,
+        step1Result,
+        transcription,
+        enrichedResults,
+      )
+      this.logger.log(`Job ${jobId} | Step 2 complete`)
+
+      // 8. Step 3: RAG-powered Compliance Audit (skip if no RAG documents)
+      if (ragExcerpts.length > 0) {
+        await this.generateStep3(
+          jobId,
+          step1Result,
+          step2Result,
+          ragExcerpts,
+          transcription,
+        )
+        this.logger.log(`Job ${jobId} | Step 3 complete`)
+      } else {
+        this.logger.log(
+          `Job ${jobId} | Step 3 skipped (no RAG documents retrieved)`,
+        )
+      }
+
+      // 9. Complete the job
+      this.store.complete(jobId)
     } catch (error) {
       this.logger.error(`Job ${jobId} | Appointment processing error:`, error)
       this.store.fail(
@@ -190,44 +221,111 @@ export class AppointmentNotesService {
     }
   }
 
-  private async generateNote(
+  private async generateStep1(
     jobId: string,
     transcription: string,
-    ragExcerpts: SearchResult[],
-  ): Promise<void> {
-    const prompt = buildPrompt(transcription, ragExcerpts)
+  ): Promise<Step1Extraction> {
+    const prompt = buildStep1Prompt(transcription)
     this.logger.log(
-      `Job ${jobId} | LLM prompt (${prompt.length.toLocaleString()} chars):\n--- START PROMPT ---\n${prompt}\n--- END PROMPT ---`,
+      `Job ${jobId} | Step 1 prompt (${prompt.length.toLocaleString()} chars)`,
     )
 
     const result = streamText({
       model: openai('gpt-4.1'),
-      system: APPOINTMENT_NOTE_SYSTEM_PROMPT,
+      system: STEP1_SYSTEM_PROMPT,
       prompt,
       temperature: 0,
-      output: Output.object({ schema: homeVisitNoteSchema }),
+      output: Output.object({ schema: Step1ExtractionSchema }),
       onError: ({ error }) => {
-        this.logger.error(`Job ${jobId} | Stream error:`, error)
+        this.logger.error(`Job ${jobId} | Step 1 stream error:`, error)
       },
     })
 
     for await (const partial of result.partialOutputStream) {
-      this.store.addPartial(jobId, partial)
+      this.store.addPartial(jobId, { step1: partial })
     }
 
     const finalObject = await result.output
-    if (finalObject) {
-      const sectionCount = Object.keys(finalObject).length
-      const actionCount = Object.values(finalObject).reduce((sum, section) => {
-        if (section && 'actions' in section && Array.isArray(section.actions)) {
-          return sum + section.actions.length
-        }
-        return sum
-      }, 0)
-      this.logger.log(
-        `Job ${jobId} | Note generated: ${sectionCount} sections, ${actionCount} actions`,
-      )
-      this.store.complete(jobId, finalObject)
+    if (!finalObject) {
+      throw new Error('Step 1 produced no output')
     }
+
+    this.store.completeStep1(jobId, finalObject)
+    return finalObject
+  }
+
+  private async generateStep2(
+    jobId: string,
+    step1Result: Step1Extraction,
+    transcription: string,
+    enrichedResults: EnrichedSearchResult[],
+  ): Promise<Step2Actions> {
+    const step1Json = JSON.stringify(step1Result)
+    const prompt = buildStep2Prompt(step1Json, transcription, enrichedResults)
+    this.logger.log(
+      `Job ${jobId} | Step 2 prompt (${prompt.length.toLocaleString()} chars)`,
+    )
+
+    const result = streamText({
+      model: openai('gpt-4.1'),
+      system: STEP2_SYSTEM_PROMPT,
+      prompt,
+      temperature: 0,
+      output: Output.object({ schema: Step2ActionsSchema }),
+      onError: ({ error }) => {
+        this.logger.error(`Job ${jobId} | Step 2 stream error:`, error)
+      },
+    })
+
+    for await (const partial of result.partialOutputStream) {
+      this.store.addPartial(jobId, { step1: step1Result, step2: partial })
+    }
+
+    const finalObject = await result.output
+    if (!finalObject) {
+      throw new Error('Step 2 produced no output')
+    }
+
+    this.store.completeStep2(jobId, finalObject)
+    return finalObject
+  }
+
+  private async generateStep3(
+    jobId: string,
+    step1Result: Step1Extraction,
+    step2Result: Step2Actions,
+    ragExcerpts: SearchResult[],
+    transcription: string,
+  ): Promise<void> {
+    const prompt = buildStep3Prompt(ragExcerpts, transcription)
+    this.logger.log(
+      `Job ${jobId} | Step 3 prompt (${prompt.length.toLocaleString()} chars)`,
+    )
+
+    const result = streamText({
+      model: openai('gpt-4.1'),
+      system: STEP3_SYSTEM_PROMPT,
+      prompt,
+      temperature: 0,
+      output: Output.object({ schema: Step3ComplianceSchema }),
+      onError: ({ error }) => {
+        this.logger.error(`Job ${jobId} | Step 3 stream error:`, error)
+      },
+    })
+
+    for await (const partial of result.partialOutputStream) {
+      this.store.addPartial(jobId, {
+        step1: step1Result,
+        step2: step2Result,
+        step3: partial,
+      })
+    }
+
+    const finalObject = await result.output
+    if (!finalObject) {
+      throw new Error('Step 3 produced no output')
+    }
+
+    this.store.completeStep3(jobId, finalObject)
   }
 }

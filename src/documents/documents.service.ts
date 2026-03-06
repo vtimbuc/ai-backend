@@ -4,7 +4,7 @@ import { ChunkerService } from './chunker.service.js'
 import { EmbedderService } from './embedder.service.js'
 import { VectorStoreService } from './vector-store.service.js'
 import { DocumentsStore } from './documents.store.js'
-import type { SearchResult } from './document.schemas.js'
+import type { SearchResult, ParentChunk } from './document.schemas.js'
 
 const MAX_PAGES = 200
 
@@ -27,7 +27,7 @@ export class DocumentsService {
 
     try {
       // Step 1: Upload PDF to Supabase Storage
-      console.log(`[${jobId}] Step 1/7: Uploading PDF to Supabase Storage...`)
+      console.log(`[${jobId}] Step 1/6: Uploading PDF to Supabase Storage...`)
       const storagePath = await this.vectorStore.uploadPdf(
         file.originalname,
         file.buffer,
@@ -36,63 +36,67 @@ export class DocumentsService {
         `[${jobId}] Uploaded to: ${storagePath} (${this.elapsed(startTime)})`,
       )
 
-      // Step 2: Convert PDF to images (fast, no API calls)
-      console.log(`[${jobId}] Step 2/7: Converting PDF pages to images...`)
+      // Step 2: Parse PDF via Docling (or Vision fallback)
+      console.log(`[${jobId}] Step 2/6: Parsing PDF...`)
       this.store.emit(jobId, 'parsing_page', { page: 0, total: 0 })
-      const pageImages = await this.pdfParser.convertToImages(file.buffer)
-      const pageCount = pageImages.length
+      const parseResult = await this.pdfParser.parse(
+        file.buffer,
+        file.originalname,
+        (step, detail) => {
+          console.log(
+            `[${jobId}] Parse step: ${step} ${detail ? JSON.stringify(detail) : ''} (${this.elapsed(startTime)})`,
+          )
+          this.store.emit(jobId, 'parsing_page', { step, ...detail })
+        },
+      )
       console.log(
-        `[${jobId}] ${pageCount} pages converted to images (${this.elapsed(startTime)})`,
+        `[${jobId}] Parsed: ${parseResult.chunks.length} chunks, ${parseResult.pageCount} pages (${this.elapsed(startTime)})`,
       )
 
-      // Check page count BEFORE expensive Vision calls
-      if (pageCount > MAX_PAGES) {
+      // Check page count
+      if (parseResult.pageCount > MAX_PAGES) {
         throw new Error(
-          `PDF has ${pageCount} pages. Maximum allowed is ${MAX_PAGES}.`,
+          `PDF has ${parseResult.pageCount} pages. Maximum allowed is ${MAX_PAGES}.`,
         )
       }
 
-      // Step 3: Extract markdown from images via GPT-4o Vision
-      console.log(
-        `[${jobId}] Step 3/7: Extracting text via GPT-4o Vision (${pageCount} pages)...`,
-      )
-      const { markdown, pages } = await this.pdfParser.extractPages(
-        pageImages,
-        (page, total) => {
-          console.log(
-            `[${jobId}] Parsed page ${page}/${total} (${this.elapsed(startTime)})`,
-          )
-          this.store.emit(jobId, 'parsing_page', { page, total })
-        },
-      )
-      console.log(`[${jobId}] All pages extracted (${this.elapsed(startTime)})`)
-
-      // Step 4: Create document record + save pages
-      console.log(
-        `[${jobId}] Step 4/7: Saving document and ${pages.length} pages to DB...`,
-      )
+      // Step 3: Create document record
+      console.log(`[${jobId}] Step 3/6: Saving document to DB...`)
       this.store.emit(jobId, 'stitching', {})
       const documentId = await this.vectorStore.createDocument({
         name: documentName,
         originalFilename: file.originalname,
         storagePath,
-        pageCount,
-        parsedMarkdown: markdown,
+        pageCount: parseResult.pageCount,
+        parsedMarkdown: parseResult.markdown,
+        formFields: parseResult.formFields,
       })
-      await this.vectorStore.insertPages(documentId, pages)
       console.log(
         `[${jobId}] Document created: ${documentId} (${this.elapsed(startTime)})`,
       )
 
-      // Step 5: Chunk
-      console.log(`[${jobId}] Step 5/7: Chunking document...`)
+      // Step 4: Map Docling chunks to ParentChunk format + create child chunks
+      console.log(`[${jobId}] Step 4/6: Creating parent/child chunks...`)
       this.store.emit(jobId, 'chunking', { parentChunks: 0, childChunks: 0 })
-      const { parents, children } = this.chunker.createChunks(
-        markdown,
-        documentId,
-        documentName,
+
+      const parents: ParentChunk[] = parseResult.chunks.map((c) => ({
+        content: c.text,
+        metadata: {
+          documentId,
+          documentName,
+          sectionPath: c.sectionPath,
+          pageNumbers: c.pageNumbers,
+          chunkType: c.chunkType,
+          chunkIndex: c.chunkIndex,
+        },
+      }))
+
+      // Use our chunker to create overlapping child windows from each parent
+      const children = parents.map((parent) =>
+        this.chunker.createChildChunks(parent.content),
       )
       const totalChildren = children.reduce((sum, c) => sum + c.length, 0)
+
       console.log(
         `[${jobId}] Created ${parents.length} parent chunks, ${totalChildren} child chunks (${this.elapsed(startTime)})`,
       )
@@ -101,9 +105,9 @@ export class DocumentsService {
         childChunks: totalChildren,
       })
 
-      // Step 6: Embed
+      // Step 5: Embed
       console.log(
-        `[${jobId}] Step 6/7: Embedding ${totalChildren} child chunks...`,
+        `[${jobId}] Step 5/6: Embedding ${totalChildren} child chunks...`,
       )
       await this.embedder.embedChildren(children, (done, total) => {
         console.log(
@@ -112,8 +116,8 @@ export class DocumentsService {
         this.store.emit(jobId, 'embedding', { progress: done, total })
       })
 
-      // Step 7: Store chunks in DB
-      console.log(`[${jobId}] Step 7/7: Storing chunks in database...`)
+      // Step 6: Store chunks in DB
+      console.log(`[${jobId}] Step 6/6: Storing chunks in database...`)
       const parentIds = await this.vectorStore.insertParentChunks(
         documentId,
         parents,

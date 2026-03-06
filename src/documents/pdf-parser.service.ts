@@ -6,6 +6,9 @@ import { promisify } from 'util'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
+import { DoclingService } from './docling.service.js'
+import { DiagramDescriberService } from './diagram-describer.service.js'
+import type { ParseResult, DoclingChunk } from './document.schemas.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -31,10 +34,129 @@ export interface ParsedPage {
 
 @Injectable()
 export class PdfParserService {
+  constructor(
+    private readonly docling: DoclingService,
+    private readonly diagramDescriber: DiagramDescriberService,
+  ) {}
+
   /**
-   * Convert PDF buffer to page images. Call this first to get page count
-   * before committing to expensive Vision API calls.
+   * Parse a PDF using Docling (primary) with Ghostscript+Vision fallback.
    */
+  async parse(
+    pdfBuffer: Buffer,
+    filename: string,
+    onProgress?: (step: string, detail?: Record<string, unknown>) => void,
+  ): Promise<ParseResult> {
+    // Try Docling first
+    const doclingAvailable = await this.docling.isAvailable()
+
+    if (doclingAvailable) {
+      try {
+        return await this.parseWithDocling(pdfBuffer, filename, onProgress)
+      } catch (err) {
+        console.warn(
+          `Docling pipeline failed, falling back to Vision: ${err instanceof Error ? err.message : err}`,
+        )
+      }
+    } else {
+      console.warn(
+        'Docling service unavailable, using Ghostscript + Vision fallback',
+      )
+    }
+
+    // Fallback: Ghostscript + Vision
+    return this.parseWithVisionFallback(pdfBuffer, onProgress)
+  }
+
+  private async parseWithDocling(
+    pdfBuffer: Buffer,
+    filename: string,
+    onProgress?: (step: string, detail?: Record<string, unknown>) => void,
+  ): Promise<ParseResult> {
+    // 1. Call Docling service
+    onProgress?.('docling_converting')
+    console.log('Calling Docling service for PDF conversion...')
+    const doclingResult = await this.docling.convert(pdfBuffer, filename)
+    console.log(
+      `Docling returned ${doclingResult.chunks.length} chunks, ${doclingResult.images.length} images, ${doclingResult.formFields.length} form fields`,
+    )
+
+    // 2. Describe images/diagrams with Vision
+    let diagramChunks: DoclingChunk[] = []
+    if (doclingResult.images.length > 0) {
+      onProgress?.('describing_diagrams', {
+        count: doclingResult.images.length,
+      })
+      console.log(
+        `Describing ${doclingResult.images.length} images with GPT-4.1 Vision...`,
+      )
+      const descriptions = await this.diagramDescriber.describe(
+        doclingResult.images,
+      )
+
+      diagramChunks = descriptions.map((d, i) => ({
+        text: `[Diagram: ${d.label}]\n${d.description}`,
+        sectionPath: ['Visual Elements', d.label],
+        pageNumbers: d.pageIndex ? [d.pageIndex] : [],
+        chunkType: 'diagram' as const,
+        chunkIndex: doclingResult.chunks.length + i,
+      }))
+
+      console.log(`Created ${diagramChunks.length} diagram description chunks`)
+    }
+
+    return {
+      markdown: doclingResult.markdown,
+      chunks: [...doclingResult.chunks, ...diagramChunks],
+      formFields: doclingResult.formFields,
+      pageCount: doclingResult.pageCount,
+    }
+  }
+
+  /**
+   * Fallback: original Ghostscript + Vision pipeline.
+   * Returns data in the same ParseResult shape but with no form fields.
+   */
+  private async parseWithVisionFallback(
+    pdfBuffer: Buffer,
+    onProgress?: (step: string, detail?: Record<string, unknown>) => void,
+  ): Promise<ParseResult> {
+    onProgress?.('vision_converting')
+    const pageImages = await this.convertToImages(pdfBuffer)
+    const pageCount = pageImages.length
+
+    onProgress?.('vision_extracting', { total: pageCount })
+    const { markdown, pages } = await this.extractPages(pageImages)
+
+    // Convert Vision output into DoclingChunk-shaped data
+    // Each page becomes a chunk (rough but functional fallback)
+    const chunks: DoclingChunk[] = pages.map((p, i) => ({
+      text: p.rawMarkdown,
+      sectionPath: [`Page ${p.pageIndex + 1}`],
+      pageNumbers: [p.pageIndex + 1],
+      chunkType: this.detectChunkType(p.rawMarkdown),
+      chunkIndex: i,
+    }))
+
+    return {
+      markdown,
+      chunks,
+      formFields: [],
+      pageCount,
+    }
+  }
+
+  private detectChunkType(
+    content: string,
+  ): 'text' | 'table' | 'procedure' | 'diagram' {
+    if (content.includes('[DIAGRAM:')) return 'diagram'
+    if (content.includes('|') && content.includes('---')) return 'table'
+    if (/^\s*\d+\.\s/m.test(content)) return 'procedure'
+    return 'text'
+  }
+
+  // ── Legacy Ghostscript + Vision methods (kept for fallback) ──
+
   async convertToImages(pdfBuffer: Buffer): Promise<Buffer[]> {
     const tmpDir = await mkdtemp(join(tmpdir(), 'pdf-'))
     const pdfPath = join(tmpDir, 'input.pdf')
@@ -82,9 +204,6 @@ export class PdfParserService {
     }
   }
 
-  /**
-   * Extract markdown from pre-converted page images via GPT-4o Vision.
-   */
   async extractPages(
     pageImages: Buffer[],
     onProgress?: (page: number, total: number) => void,

@@ -72,22 +72,7 @@ export class AppointmentNotesController {
     }
 
     return new Observable<MessageEvent>((subscriber) => {
-      // Replay current state
-      if (job.transcription) {
-        subscriber.next({
-          data: {
-            type: 'transcript',
-            data: { transcription: job.transcription },
-          },
-        } as MessageEvent)
-      }
-
-      if (job.ragResults) {
-        subscriber.next({
-          data: { type: 'rag_results', data: { results: job.ragResults } },
-        } as MessageEvent)
-      }
-
+      // Replay partials
       for (const partial of job.partials) {
         subscriber.next({
           data: { type: 'partial', data: partial },

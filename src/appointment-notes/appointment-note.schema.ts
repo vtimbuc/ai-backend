@@ -1,153 +1,198 @@
 import { z } from 'zod'
 
-// OpenAI Structured Outputs does not support oneOf/discriminatedUnion,
-// so we use a single flat object with a type enum and nullable fields
-// for type-specific properties. Grouped into 3 UI rendering patterns
-// (alert, referral, task) instead of 11 clinical categories.
-export const inlineActionSchema = z
-  .object({
-    type: z
-      .enum(['alert', 'referral', 'task'])
-      .describe(
-        'The action type: alert (banner), referral (card), task (checklist item)',
-      ),
-    reason: z
-      .string()
-      .describe('How this action relates to the parent section content'),
-    priority: z.enum(['urgent', 'routine', 'informational']),
-    citationIndices: z
-      .array(z.number().int().min(0))
-      .describe('Indices into the RAG results array that support this action'),
-
-    // alert fields (nullable)
-    severity: z
-      .enum(['critical', 'high', 'medium', 'low'])
-      .nullable()
-      .describe('Alert severity level (alert only)'),
-    alertCategory: z
-      .enum([
-        'escalation',
-        'safeguarding',
-        'missing_assessment',
-        'clinical_risk',
-        'medication_risk',
-      ])
-      .nullable()
-      .describe('Alert category (alert only)'),
-    pathway: z
-      .string()
-      .nullable()
-      .describe(
-        'Escalation route, e.g. 999, GP urgent, A&E, MASH (alert only)',
-      ),
-
-    // referral fields (nullable)
-    service: z
-      .string()
-      .nullable()
-      .describe('Specialist service or team to refer to (referral only)'),
-    urgency: z
-      .string()
-      .nullable()
-      .describe(
-        'Referral urgency, e.g. urgent, routine, 2-week wait (referral only)',
-      ),
-    keyInformation: z
-      .string()
-      .nullable()
-      .describe('Key clinical information for the referral (referral only)'),
-
-    // task fields (nullable)
-    taskCategory: z
-      .enum([
-        'follow_up',
-        'communication',
-        'equipment',
-        'prescribing',
-        'admin',
-        'patient_education',
-      ])
-      .nullable()
-      .describe('Task sub-category (task only)'),
-    label: z.string().nullable().describe('Short actionable text (task only)'),
-    detail: z
-      .string()
-      .nullable()
-      .describe(
-        'Specifics: medication info, equipment item, recipient, etc. (task only)',
-      ),
-    timeframe: z
-      .string()
-      .nullable()
-      .describe('When this task should happen (task only)'),
-  })
-  .describe(
-    'An inline action. Populate the fields relevant to the chosen type; set irrelevant fields to null.',
-  )
-
-export type InlineAction = z.infer<typeof inlineActionSchema>
-
-// --- Visit Summary ---
-
-const visitSummarySchema = z.object({
-  oneLiner: z
-    .string()
-    .describe(
-      'Single sentence summarising who, why, and the key outcome of the visit',
-    ),
-  urgencyLevel: z
-    .enum(['emergency', 'urgent', 'soon', 'routine'])
-    .describe('Overall urgency classification for this visit'),
-  urgencyRationale: z
-    .string()
-    .describe('Brief explanation of why this urgency level was assigned'),
-  keyFindings: z
-    .array(z.string())
-    .describe('Top 3-5 findings in priority order'),
-  immediateActionsRequired: z
-    .boolean()
-    .describe('Whether any actions require immediate attention'),
+const formDataEntrySchema = z.object({
+  key: z.string().describe('Form field name'),
+  value: z.string().describe('Form field value as a string'),
 })
 
-// --- Policy Reference ---
+const formDataSchema = z
+  .array(formDataEntrySchema)
+  .describe('Key-value pairs for form fields')
 
-const policyReferenceSchema = z.object({
+const ragCitationSchema = z.object({
   citationIndex: z
     .number()
     .int()
     .min(0)
-    .describe('Index into the RAG results array'),
-  relevance: z
+    .describe('Index of the RAG excerpt used'),
+  documentName: z.string().describe('Name of the source policy or SOP'),
+  sectionPath: z
+    .array(z.string())
+    .describe('Section path from the RAG document if available'),
+  pageNumbers: z
+    .array(z.number().int())
+    .describe('Page numbers from the RAG document if available'),
+  exactQuote: z
     .string()
-    .describe('One sentence explaining why this policy is relevant here'),
-  complianceStatus: z
-    .enum(['compliant', 'gap_identified', 'not_applicable'])
     .describe(
-      'Whether practice aligns with policy, a gap was found, or the policy is informational only',
+      'Short verbatim quote from the policy or SOP supporting the action or audit finding',
     ),
 })
 
-// --- Clinical Sections ---
-
-const clinicalSection = z.object({
-  content: z
+const transcriptEvidenceSchema = z.object({
+  quote: z
+    .string()
+    .describe('Short relevant verbatim snippet from the transcript'),
+  speaker: z
     .string()
     .nullable()
-    .describe('Narrative clinical content for this section'),
-  citationIndices: z
-    .array(z.number().int().min(0))
-    .describe('Indices into the RAG results array relevant to this section'),
-  policyReferences: z
-    .array(policyReferenceSchema)
-    .describe(
-      'Rich policy references with relevance explanations and compliance status',
-    ),
-  actions: z
-    .array(inlineActionSchema)
-    .describe('Contextual actions arising from this section'),
+    .describe('Speaker if identifiable, otherwise null'),
 })
 
-const medicationEntry = z.object({
+const quickActionSchema = z.object({
+  type: z
+    .enum([
+      'phone_call',
+      'email',
+      'sms',
+      'book_follow_up',
+      'submit_form',
+      'copy_text',
+      'manual',
+    ])
+    .describe('UI action type'),
+  label: z.string().describe('Short action label for the UI'),
+  requiresClinicianReview: z
+    .literal(true)
+    .describe('All outbound actions must require clinician review'),
+  recipientName: z
+    .string()
+    .nullable()
+    .describe('Recipient or service name if known'),
+  phoneNumber: z
+    .string()
+    .nullable()
+    .describe(
+      'Phone number for phone_call or sms. Must only be included if explicitly available from trusted input or RAG.',
+    ),
+  emailAddress: z
+    .string()
+    .nullable()
+    .describe(
+      'Email address for email actions. Must only be included if explicitly available from trusted input or RAG.',
+    ),
+  emailSubject: z
+    .string()
+    .nullable()
+    .describe('Prefilled email subject for email actions'),
+  emailBody: z
+    .string()
+    .nullable()
+    .describe('Prefilled email body for email actions'),
+  smsBody: z
+    .string()
+    .nullable()
+    .describe('Prefilled SMS message for sms actions'),
+  followUpDays: z
+    .number()
+    .int()
+    .nullable()
+    .describe('Days until follow-up for book_follow_up actions'),
+  formName: z
+    .string()
+    .nullable()
+    .describe('Display name of the form for submit_form actions'),
+  formSlug: z
+    .string()
+    .nullable()
+    .describe('Internal workflow or form key if available'),
+  formData: formDataSchema
+    .nullable()
+    .describe('Prefilled form payload for submit_form actions'),
+  textToCopy: z
+    .string()
+    .nullable()
+    .describe('Text for copy_text or manual actions'),
+  contactStatus: z
+    .enum(['prefilled', 'missing', 'not_required'])
+    .describe(
+      'Whether recipient contact details were available for this action',
+    ),
+})
+
+const patientDemographicsSchema = z.object({
+  name: z.string().nullable().describe('Patient name if mentioned'),
+  dob: z.string().nullable().describe('Date of birth if mentioned'),
+  nhsNumber: z
+    .string()
+    .nullable()
+    .describe('The 10-digit NHS number if mentioned'),
+  address: z.string().nullable().describe('Patient home address if mentioned'),
+  ageOrAgeBracket: z
+    .string()
+    .nullable()
+    .describe('Age or age bracket if mentioned'),
+  gender: z.string().nullable().describe('Gender if mentioned'),
+  livingArrangement: z
+    .string()
+    .nullable()
+    .describe('Lives alone, with family, with carer, care home, etc.'),
+  mobilityStatus: z.string().nullable().describe('Mobility level if mentioned'),
+  communicationNeeds: z
+    .string()
+    .nullable()
+    .describe('Language, hearing, cognitive, or communication barriers'),
+})
+
+const visitMetadataSchema = z.object({
+  visitType: z
+    .enum(['scheduled', 'unscheduled', 'urgent', 'follow_up'])
+    .describe('Type of appointment'),
+  presentPersons: z
+    .array(z.string())
+    .describe('Roles present: patient, carer, family member, staff, etc.'),
+  visitDuration: z
+    .string()
+    .nullable()
+    .describe('Approximate duration if explicitly mentioned'),
+  practitionerName: z
+    .string()
+    .nullable()
+    .describe('Name of the practitioner if explicitly stated'),
+  practitionerRoleOrTeam: z
+    .string()
+    .nullable()
+    .describe(
+      'Practitioner role or team if explicitly stated, e.g. Registered Nurse, District Nursing Team',
+    ),
+  contactExtension: z
+    .string()
+    .nullable()
+    .describe('Practitioner contact extension or number if explicitly stated'),
+})
+
+const soapNoteSchema = z.object({
+  subjective: z
+    .string()
+    .nullable()
+    .describe(
+      'Patient-reported symptoms, concerns, history, and other subjective details',
+    ),
+  objective: z
+    .string()
+    .nullable()
+    .describe(
+      'Examination findings, observations, measurements, and objective findings',
+    ),
+  assessment: z
+    .string()
+    .nullable()
+    .describe('Clinical impression explicitly stated in the transcript'),
+  plan: z
+    .string()
+    .nullable()
+    .describe('Actions or next steps explicitly discussed in the transcript'),
+})
+
+const vitalSignSchema = z.object({
+  name: z.string().describe('Vital sign name, e.g. BP, HR, SpO2, Temp'),
+  value: z.string().describe('Recorded value with units'),
+  interpretation: z
+    .enum(['normal', 'abnormal', 'critical', 'not_assessed'])
+    .describe('Clinical interpretation'),
+})
+
+const medicationEntrySchema = z.object({
   name: z.string().nullable().describe('Medication name'),
   dose: z.string().nullable().describe('Dose and units'),
   route: z.string().nullable().describe('Route of administration'),
@@ -158,70 +203,147 @@ const medicationEntry = z.object({
     .describe('What happened with this medication'),
 })
 
-const medicationsSection = z.object({
-  entries: z.array(medicationEntry).nullable().describe('Medication entries'),
-  citationIndices: z
-    .array(z.number().int().min(0))
-    .describe('Indices into the RAG results array relevant to medications'),
-  policyReferences: z
-    .array(policyReferenceSchema)
-    .describe(
-      'Rich policy references with relevance explanations and compliance status',
-    ),
-  actions: z.array(inlineActionSchema).describe('Medication-related actions'),
+const socialContextSchema = z.object({
+  safeguardingConcerns: z
+    .string()
+    .nullable()
+    .describe('Any safeguarding concerns identified'),
+  socialIsolation: z.boolean().nullable().describe('Signs of social isolation'),
+  carerStress: z
+    .boolean()
+    .nullable()
+    .describe('Signs of carer stress or burnout'),
+  homeEnvironment: z
+    .string()
+    .nullable()
+    .describe('Notable environmental observations'),
+  capacityConcerns: z
+    .string()
+    .nullable()
+    .describe('Mental capacity concerns if mentioned'),
 })
 
-// --- Action Summary ---
-
-const actionSummaryItemSchema = z.object({
-  type: z
-    .enum(['alert', 'referral', 'task'])
-    .describe('Action type matching the inline action types'),
-  priority: z.enum(['urgent', 'routine', 'informational']),
-  summary: z.string().describe('Concise description of the action'),
-  timeframe: z
+export const Step1ExtractionSchema = z.object({
+  urgencyLevel: z
+    .enum(['emergency', 'urgent', 'soon', 'routine'])
+    .describe('Overall urgency classification'),
+  urgencyRationale: z
+    .string()
+    .describe('Brief explanation of why this urgency was assigned'),
+  executiveSummary: z
+    .string()
+    .describe('1-2 sentence summary for top-of-screen display'),
+  redFlags: z
+    .array(z.string())
+    .describe('Immediate or high-risk concerns for prominent UI surfacing'),
+  keyConditions: z
+    .array(z.string())
+    .describe('Top 3-5 clinical conditions or findings in priority order'),
+  patientDemographics: patientDemographicsSchema.describe(
+    'Patient demographics extracted from transcript',
+  ),
+  visitMetadata: visitMetadataSchema.describe('Visit context and metadata'),
+  soapNote: soapNoteSchema.describe('SOAP-format clinical note'),
+  vitals: z
+    .array(vitalSignSchema)
+    .describe('Vital signs recorded during the appointment'),
+  medications: z
+    .array(medicationEntrySchema)
+    .describe('Medications discussed, started, stopped, or changed'),
+  socialContext: socialContextSchema.describe(
+    'Social and safeguarding context',
+  ),
+  transcriptQualityNotes: z
     .string()
     .nullable()
-    .describe('When this action should be completed'),
-  sourceSection: z
+    .describe(
+      'Issues with transcript quality: inaudible sections, contradictions, unclear segments',
+    ),
+})
+
+export type Step1Extraction = z.infer<typeof Step1ExtractionSchema>
+
+const gpUpdateLetterSchema = z.object({
+  recipientPractice: z
+    .string()
+    .describe('Target GP practice name or "GP Surgery" if unknown'),
+  subject: z.enum([
+    '[Urgent] Community Nursing Visit Update',
+    '[Routine] Community Nursing Visit Update',
+  ]),
+  body: z
     .string()
     .describe(
-      'Key of the clinical section that triggered this action (e.g. "assessment", "plan")',
+      'Professional ready-to-send clinical letter using exact demographics from Step 1 if available',
     ),
-  citationIndices: z
-    .array(z.number().int().min(0))
-    .describe('Indices into the RAG results array that support this action'),
+  priority: z.enum(['urgent', 'routine']).describe('Letter priority'),
+  quickActions: z
+    .array(quickActionSchema)
+    .describe('Actions to send, copy, or otherwise use the GP letter'),
+})
 
-  // alert fields (nullable)
-  severity: z
-    .enum(['critical', 'high', 'medium', 'low'])
-    .nullable()
-    .describe('Alert severity level (alert only)'),
-  alertCategory: z
-    .enum([
-      'escalation',
-      'safeguarding',
-      'missing_assessment',
-      'clinical_risk',
-      'medication_risk',
-    ])
-    .nullable()
-    .describe('Alert category (alert only)'),
-  pathway: z.string().nullable().describe('Escalation route (alert only)'),
+const sbarHandoverSchema = z.object({
+  situation: z.string().describe('SBAR situation'),
+  background: z.string().describe('SBAR background'),
+  assessment: z.string().describe('SBAR assessment'),
+  recommendation: z.string().describe('SBAR recommendation'),
+  quickActions: z
+    .array(quickActionSchema)
+    .describe('Actions to copy, send, or otherwise use the SBAR handover'),
+})
 
-  // referral fields (nullable)
-  service: z
+const patientCommunicationSchema = z.object({
+  recipient: z.enum(['patient', 'carer']).describe('Intended recipient'),
+  format: z.enum(['sms', 'email']).describe('Draft communication format'),
+  subject: z
     .string()
     .nullable()
-    .describe('Specialist service or team (referral only)'),
-  urgency: z.string().nullable().describe('Referral urgency (referral only)'),
+    .describe('Email subject if format=email, otherwise null'),
+  message: z
+    .string()
+    .describe('Patient-friendly draft message in clear, plain language'),
+  quickActions: z
+    .array(quickActionSchema)
+    .describe('Actions to send or copy this communication'),
+  supportingTranscriptEvidence: z
+    .array(transcriptEvidenceSchema)
+    .describe('Transcript evidence supporting this communication'),
+})
+
+const referralSchema = z.object({
+  service: z.string().describe('Service or team to refer to'),
+  targetProvider: z
+    .string()
+    .nullable()
+    .describe('Specific provider name if known'),
+  suggestedFormName: z
+    .string()
+    .nullable()
+    .describe('Specific referral form or workflow name if evident'),
+  urgency: z
+    .enum(['emergency', 'urgent', 'routine', '2_week_wait'])
+    .describe('Referral urgency'),
+  reason: z.string().describe('Clinical reason for referral'),
   keyInformation: z
     .string()
-    .nullable()
-    .describe('Key clinical information (referral only)'),
+    .describe('Key clinical information needed for referral'),
+  suggestedTimeframe: z.string().describe('When the referral should be made'),
+  prefilledFormData: formDataSchema.describe(
+    'Key-value pairs suitable for mapping into digital forms',
+  ),
+  supportingTranscriptEvidence: z
+    .array(transcriptEvidenceSchema)
+    .describe('Transcript evidence supporting this referral'),
+  ragCitations: z
+    .array(ragCitationSchema)
+    .describe('Policies or SOPs supporting this referral'),
+  quickActions: z
+    .array(quickActionSchema)
+    .describe('Actions to call, email, submit, or copy referral content'),
+})
 
-  // task fields (nullable)
-  taskCategory: z
+const internalTaskSchema = z.object({
+  category: z
     .enum([
       'follow_up',
       'communication',
@@ -229,169 +351,94 @@ const actionSummaryItemSchema = z.object({
       'prescribing',
       'admin',
       'patient_education',
-    ])
-    .nullable()
-    .describe('Task sub-category (task only)'),
-  label: z.string().nullable().describe('Short actionable text (task only)'),
-  detail: z.string().nullable().describe('Specifics (task only)'),
-})
-
-const actionSummarySectionSchema = z.object({
-  totalCount: z.number().int().min(0).describe('Total number of actions'),
-  urgentCount: z
-    .number()
-    .int()
-    .min(0)
-    .describe('Number of actions with urgent priority'),
-  items: z
-    .array(actionSummaryItemSchema)
-    .describe('All actions consolidated from all clinical sections'),
-})
-
-// --- Contact Entry ---
-
-const contactEntrySchema = z.object({
-  role: z
-    .string()
-    .describe(
-      'Role or service name, e.g. "Tissue Viability Nurse", "MASH Referral Line"',
-    ),
-  relevance: z.string().describe('Why this contact is relevant to this visit'),
-  citationIndices: z
-    .array(z.number().int().min(0))
-    .describe(
-      'Indices into the RAG results array that contain the actual contact details',
-    ),
-})
-
-// --- Email Draft ---
-
-const emailDraftSchema = z.object({
-  purpose: z
-    .enum([
-      'referral',
-      'escalation',
-      'follow_up',
-      'handover',
-      'equipment_request',
       'safeguarding',
     ])
-    .describe('Purpose of this email'),
-  recipientRole: z
-    .string()
-    .describe(
-      'Role title of the intended recipient, e.g. "District Nursing Team Lead"',
-    ),
-  subject: z
-    .string()
-    .describe(
-      'Email subject line, format: "[Urgent/Routine] [Purpose] - Community Nursing Home Visit"',
-    ),
-  body: z
-    .string()
-    .describe(
-      'Full email body with PII placeholders like [Patient Name], [Patient NHS Number], [Patient DOB]',
-    ),
-  priority: z.enum(['urgent', 'routine']).describe('Email priority level'),
-  citationIndices: z
-    .array(z.number().int().min(0))
-    .describe('Indices into the RAG results array referenced in this email'),
-  relatedContactIndices: z
-    .array(z.number().int().min(0))
-    .describe('Indices into the contacts array for the recipient'),
+    .describe('Task category'),
+  label: z.string().describe('Short actionable text'),
+  detail: z.string().describe('Specific detail: what, when, who'),
+  priority: z
+    .enum(['urgent', 'routine', 'informational'])
+    .describe('Task priority'),
+  timeframe: z.string().describe('When the task should happen'),
+  owner: z.string().describe('Role responsible for the task'),
+  supportingTranscriptEvidence: z
+    .array(transcriptEvidenceSchema)
+    .describe('Transcript evidence supporting this task'),
+  ragCitations: z
+    .array(ragCitationSchema)
+    .describe('Policies or SOPs supporting this task'),
+  quickActions: z
+    .array(quickActionSchema)
+    .describe('Actions to complete or progress the task'),
 })
 
-// --- Follow-Up Timeline ---
-
-const followUpTimelineEntrySchema = z.object({
-  timeframe: z
+export const Step2ActionsSchema = z.object({
+  referrals: z
+    .array(referralSchema)
+    .describe('Referrals required based on the case'),
+  internalTasks: z
+    .array(internalTaskSchema)
+    .describe('Internal follow-up tasks and reminders'),
+  gpUpdateLetter: gpUpdateLetterSchema.describe(
+    'Draft GP update letter summarising the appointment',
+  ),
+  targetGpPractice: z
     .string()
-    .describe(
-      'When this should happen, e.g. "Immediately", "Within 24 hours", "Next 7 days"',
-    ),
-  sortOrder: z
-    .number()
-    .int()
-    .min(0)
-    .max(7)
-    .describe(
-      'Sort priority: 0=immediate, 1=same day, 2=24hrs, 3=48hrs, 4=1 week, 5=2 weeks, 6=1 month, 7=routine',
-    ),
-  description: z.string().describe('What needs to happen'),
-  owner: z
+    .nullable()
+    .describe('GP practice name if explicitly mentioned'),
+  sbarHandover: sbarHandoverSchema.describe('Standardised SBAR handover draft'),
+  patientCommunication: z
+    .array(patientCommunicationSchema)
+    .describe('Draft messages to patient or carer'),
+})
+
+export type Step2Actions = z.infer<typeof Step2ActionsSchema>
+
+const complianceAuditEntrySchema = z.object({
+  sopRule: z
     .string()
-    .describe('Role title responsible, e.g. "Community Nurse", "GP"'),
-  type: z
-    .enum(['alert', 'referral', 'task'])
-    .describe('Type of follow-up action'),
+    .describe('Concise plain-English summary of the policy requirement'),
+  citation: ragCitationSchema.describe(
+    'RAG citation supporting this audit rule',
+  ),
+  status: z.enum(['compliant', 'gap_identified', 'not_applicable']),
+  determinationReason: z.enum([
+    'verbalised_and_verifiable',
+    'not_mentioned_but_relevant',
+    'audio_limitation_visual_or_physical',
+    'out_of_scope',
+    'informational_only',
+  ]),
+  severity: z
+    .enum(['high', 'medium', 'low', 'none'])
+    .describe('Gap severity. Use none if compliant or not applicable'),
+  evidence: z
+    .string()
+    .describe('Transcript evidence or explicit explanation of omission'),
+  remediation: z
+    .string()
+    .nullable()
+    .describe('Specific remediation for gaps only'),
+  remediationQuickActions: z
+    .array(quickActionSchema)
+    .describe('Actions to help rectify identified gaps'),
 })
 
-const followUpTimelineSchema = z.object({
-  entries: z
-    .array(followUpTimelineEntrySchema)
-    .describe('Chronological list of follow-up actions ordered by sortOrder'),
+export const Step3ComplianceSchema = z.object({
+  auditEntries: z
+    .array(complianceAuditEntrySchema)
+    .describe('Compliance audit results against retrieved policies'),
 })
 
-// --- Root Schema ---
+export type Step3Compliance = z.infer<typeof Step3ComplianceSchema>
 
-export const homeVisitNoteSchema = z.object({
-  // Streams first — practitioner sees urgency immediately
-  visitSummary: visitSummarySchema.describe(
-    'Quick-glance visit summary with urgency level and key findings',
-  ),
+export interface AppointmentNoteResult {
+  step1: Step1Extraction
+  step2: Step2Actions
+  step3?: Step3Compliance
+}
 
-  // Clinical sections — unchanged order
-  visitContext: clinicalSection.describe(
-    'Visit type, setting, who was present',
-  ),
-  presentingComplaint: clinicalSection.describe('Main reason for the visit'),
-  historyOfPresentIllness: clinicalSection.describe(
-    'Symptom history, timing, context',
-  ),
-  backgroundHistory: clinicalSection.describe(
-    'Relevant past medical and social history',
-  ),
-  examinationFindings: clinicalSection.describe(
-    'Objective findings, vitals, observations',
-  ),
-  assessment: clinicalSection.describe(
-    'Clinical impression, risk stratification',
-  ),
-  medications: medicationsSection.describe('Medications discussed or changed'),
-  plan: clinicalSection.describe(
-    'Management plan, investigations, immediate next steps',
-  ),
-  safeguarding: clinicalSection.describe(
-    'Safeguarding concerns and observations',
-  ),
-  safetyNetting: clinicalSection.describe(
-    'Warning signs advice given to patient or carer',
-  ),
-  additionalNotes: clinicalSection.describe(
-    'Transcript quality issues, contradictions, other notes',
-  ),
-
-  // Actionable output sections — stream after clinical content
-  actionSummary: actionSummarySectionSchema.describe(
-    'Consolidated dashboard of all actions from all sections',
-  ),
-  contacts: z
-    .array(contactEntrySchema)
-    .describe('Relevant service contacts identified from RAG policies'),
-  emailDrafts: z
-    .array(emailDraftSchema)
-    .describe('Prefilled email drafts for referrals and communications'),
-  followUpTimeline: followUpTimelineSchema.describe(
-    'Chronological timeline of all follow-up actions',
-  ),
-})
-
-export type HomeVisitNote = z.infer<typeof homeVisitNoteSchema>
-export type MedicationEntry = z.infer<typeof medicationEntry>
-export type VisitSummary = z.infer<typeof visitSummarySchema>
-export type PolicyReference = z.infer<typeof policyReferenceSchema>
-export type ActionSummaryItem = z.infer<typeof actionSummaryItemSchema>
-export type ActionSummarySection = z.infer<typeof actionSummarySectionSchema>
-export type ContactEntry = z.infer<typeof contactEntrySchema>
-export type EmailDraft = z.infer<typeof emailDraftSchema>
-export type FollowUpTimeline = z.infer<typeof followUpTimelineSchema>
+export type MedicationEntry = z.infer<typeof medicationEntrySchema>
+export type QuickAction = z.infer<typeof quickActionSchema>
+export type RagCitation = z.infer<typeof ragCitationSchema>
+export type TranscriptEvidence = z.infer<typeof transcriptEvidenceSchema>
